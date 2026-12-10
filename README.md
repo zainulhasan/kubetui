@@ -380,6 +380,7 @@ The configuration file allows you to modify:
 - **Text Attributes**: Modify text attributes such as bold, italic, and underline.
 - **Per-tab settings**: `theme.pod` / `theme.node` / `theme.config` / `theme.network` accept `label_columns` (register labels as columns and filter terms) and `column_presets` / `default_preset` (Pod and Node only).
 - **Row highlights**: `theme.pod.highlights` and `theme.node.highlights` color rows by matching a regex against any builtin or label column (`column` + `match`; the legacy `status` form still works). The targeted column does not need to be displayed. `theme.event.highlights` colors event fields by event type.
+- **Polling interval**: `polling.interval_secs` sets how often resource lists are refreshed (default: `1`). Increase it to reduce load on the API server.
 
 A sample configuration file is available at `example/config.yaml` to help you get started.
 

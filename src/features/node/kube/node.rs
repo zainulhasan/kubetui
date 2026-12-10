@@ -45,6 +45,7 @@ pub struct NodePoller {
     shared_node_filter: SharedNodeFilter,
     kube_client: KubeClient,
     highlight_rules: Vec<HighlightRule>,
+    poll_interval: std::time::Duration,
 }
 
 impl NodePoller {
@@ -54,6 +55,7 @@ impl NodePoller {
         shared_node_filter: SharedNodeFilter,
         kube_client: KubeClient,
         highlight_rules: Vec<HighlightRule>,
+        poll_interval: std::time::Duration,
     ) -> Self {
         Self {
             tx,
@@ -61,6 +63,7 @@ impl NodePoller {
             shared_node_filter,
             kube_client,
             highlight_rules,
+            poll_interval,
         }
     }
 }
@@ -68,7 +71,7 @@ impl NodePoller {
 #[async_trait]
 impl InfiniteWorker for NodePoller {
     async fn run(&self) {
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
+        let mut interval = tokio::time::interval(self.poll_interval);
         let Self { tx, .. } = self;
         loop {
             interval.tick().await;

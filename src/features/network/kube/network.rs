@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, time};
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -192,6 +192,7 @@ pub struct NetworkPoller {
     shared_network_filter: SharedNetworkFilter,
     kube_client: KubeClient,
     api_resources: SharedApiResources,
+    poll_interval: std::time::Duration,
 }
 
 impl NetworkPoller {
@@ -202,6 +203,7 @@ impl NetworkPoller {
         shared_network_filter: SharedNetworkFilter,
         kube_client: KubeClient,
         api_resources: SharedApiResources,
+        poll_interval: std::time::Duration,
     ) -> Self {
         Self {
             tx,
@@ -210,6 +212,7 @@ impl NetworkPoller {
             shared_network_filter,
             kube_client,
             api_resources,
+            poll_interval,
         }
     }
 }
@@ -303,7 +306,7 @@ fn target_resources(api_resources: &ApiResources) -> Vec<TargetResource> {
 #[async_trait()]
 impl InfiniteWorker for NetworkPoller {
     async fn run(&self) {
-        let mut interval = tokio::time::interval(time::Duration::from_secs(1));
+        let mut interval = tokio::time::interval(self.poll_interval);
 
         let tx = &self.tx;
 

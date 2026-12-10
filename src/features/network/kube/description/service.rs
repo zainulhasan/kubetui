@@ -5,6 +5,7 @@ use k8s_openapi::{
         networking::v1::Ingress,
     },
     List,
+    Resource as _,
 };
 use kube::{Resource, ResourceExt};
 use serde_yaml::Mapping;
@@ -14,8 +15,13 @@ use crate::{
         api_resources::kube::SharedApiResources,
         network::message::NetworkRequestTargetParams,
     },
-    kube::KubeClientRequest,
+    kube::{
+        apis::networking::gateway::v1::{Gateway, HTTPRoute},
+        KubeClientRequest,
+    },
 };
+
+use super::related_resources::httproute::gateway_names;
 
 use self::to_value::ToValue;
 
@@ -34,6 +40,7 @@ where
     client: &'a C,
     namespace: String,
     name: String,
+    api_resources: SharedApiResources,
 }
 
 #[async_trait::async_trait]
@@ -41,7 +48,11 @@ impl<'a, C> Fetch<'a, C> for ServiceDescriptionWorker<'a, C>
 where
     C: KubeClientRequest,
 {
-    fn new(client: &'a C, params: NetworkRequestTargetParams, _: SharedApiResources) -> Self {
+    fn new(
+        client: &'a C,
+        params: NetworkRequestTargetParams,
+        api_resources: SharedApiResources,
+    ) -> Self {
         let NetworkRequestTargetParams {
             name, namespace, ..
         } = params;
@@ -50,6 +61,7 @@ where
             client,
             namespace,
             name,
+            api_resources,
         }
     }
 
@@ -80,6 +92,28 @@ where
             None
         };
 
+        let related_httproutes: Option<List<HTTPRoute>> = if self.httproute_v1_served().await {
+            RelatedClient::new(self.client, &self.namespace)
+                .related_resources::<HTTPRoute, _>(&vec![service.name_any()])
+                .await?
+        } else {
+            None
+        };
+
+        let related_gateways: Option<List<Gateway>> = if let Some(routes) = &related_httproutes {
+            let names = gateway_names(routes);
+
+            if names.is_empty() {
+                None
+            } else {
+                RelatedClient::new(self.client, &self.namespace)
+                    .related_resources::<Gateway, _>(&names)
+                    .await?
+            }
+        } else {
+            None
+        };
+
         let mut related_resources = Mapping::new();
 
         if let Some(ingresses) = related_ingresses {
@@ -91,6 +125,18 @@ where
         if let Some(pods) = related_pods {
             if let Some(value) = pods.to_list_value() {
                 related_resources.insert("pods".into(), value);
+            }
+        }
+
+        if let Some(httproutes) = related_httproutes {
+            if let Some(value) = httproutes.to_list_value() {
+                related_resources.insert("httproutes".into(), value);
+            }
+        }
+
+        if let Some(gateways) = related_gateways {
+            if let Some(value) = gateways.to_list_value() {
+                related_resources.insert("gateways".into(), value);
             }
         }
 
@@ -117,6 +163,19 @@ where
         }
 
         Ok(value)
+    }
+}
+
+impl<C: KubeClientRequest> ServiceDescriptionWorker<'_, C> {
+    /// Whether the cluster serves `httproutes` at v1. The reverse chain is
+    /// only fetched when served so that clusters without the Gateway API
+    /// CRDs are unaffected.
+    async fn httproute_v1_served(&self) -> bool {
+        self.api_resources.read().await.iter().any(|api| {
+            api.group() == HTTPRoute::GROUP
+                && api.name() == HTTPRoute::URL_PATH_SEGMENT
+                && api.version() == "v1"
+        })
     }
 }
 
@@ -329,6 +388,113 @@ mod tests {
         let result = worker.fetch().await;
 
         assert_eq!(result.is_err(), true);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gateway_apiがserveされているときhttproutesとgatewaysを含む() {
+        use crate::features::api_resources::kube::ApiResource;
+        use crate::kube::apis::networking::gateway::v1::{Gateway, HTTPRoute};
+        use kube::discovery::Scope;
+
+        fn httproutes() -> List<HTTPRoute> {
+            serde_yaml::from_str(indoc! {
+                "
+                items:
+                  - metadata:
+                      name: route-1
+                      namespace: default
+                    spec:
+                      parentRefs:
+                        - name: gw-1
+                      rules:
+                        - backendRefs:
+                            - name: service
+                "
+            })
+            .unwrap()
+        }
+
+        fn gateways() -> List<Gateway> {
+            serde_yaml::from_str(indoc! {
+                "
+                items:
+                  - metadata:
+                      name: gw-1
+                      namespace: default
+                    spec:
+                      gatewayClassName: test
+                      listeners: []
+                "
+            })
+            .unwrap()
+        }
+
+        let mut client = MockTestKubeClient::new();
+        mock_expect!(
+            client,
+            request,
+            [
+                (
+                    Service,
+                    eq("/api/v1/namespaces/default/services/service"),
+                    Ok(service())
+                ),
+                (
+                    List<Ingress>,
+                    eq("/apis/networking.k8s.io/v1/namespaces/default/ingresses"),
+                    Ok(ingresses())
+                ),
+                (
+                    List<Pod>,
+                    eq("/api/v1/namespaces/default/pods"),
+                    Ok(pods())
+                ),
+                (
+                    List<HTTPRoute>,
+                    eq("/apis/gateway.networking.k8s.io/v1/namespaces/default/httproutes"),
+                    Ok(httproutes())
+                ),
+                (
+                    List<Gateway>,
+                    eq("/apis/gateway.networking.k8s.io/v1/namespaces/default/gateways"),
+                    Ok(gateways())
+                )
+            ]
+        );
+
+        let target_params = NetworkRequestTargetParams {
+            namespace: "default".to_string(),
+            name: "service".to_string(),
+            version: "v1".to_string(),
+        };
+
+        let api_resources = std::sync::Arc::new(tokio::sync::RwLock::new(ApiResources::from([
+            ApiResource::Apis {
+                group: "gateway.networking.k8s.io".to_string(),
+                name: "httproutes".to_string(),
+                version: "v1".to_string(),
+                preferred_version: true,
+                scope: Scope::Namespaced,
+            },
+        ])));
+
+        let worker = ServiceDescriptionWorker::new(&client, target_params, api_resources);
+
+        let result = worker.fetch().await.unwrap();
+        let result = result.join("\n");
+
+        assert!(
+            result.contains("httproutes:"),
+            "missing httproutes:\n{}",
+            result
+        );
+        assert!(result.contains("- route-1"), "missing route-1:\n{}", result);
+        assert!(
+            result.contains("gateways:"),
+            "missing gateways:\n{}",
+            result
+        );
+        assert!(result.contains("- gw-1"), "missing gw-1:\n{}", result);
     }
 }
 

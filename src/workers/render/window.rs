@@ -238,6 +238,7 @@ impl WindowInit {
                 increase_ratio,
             )
             .action('-', decrease_ratio)
+            .action('_', decrease_ratio)
             .action(
                 KeyEvent::new(KeyCode::Char('_'), KeyModifiers::SHIFT),
                 decrease_ratio,

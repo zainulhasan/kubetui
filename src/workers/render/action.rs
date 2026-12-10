@@ -355,17 +355,24 @@ pub fn update_contents(
                 .find_widget_mut(API_DIALOG_ID)
                 .as_mut_multiple_select();
 
-            for api in apis {
-                let Ok(json) = serde_json::to_string(&api.resource) else {
-                    unreachable!()
-                };
+            let items = apis
+                .into_iter()
+                .map(|api| {
+                    let Ok(json) = serde_json::to_string(&api.resource) else {
+                        unreachable!()
+                    };
 
-                let metadata = BTreeMap::from([("key".into(), json)]);
+                    let metadata = BTreeMap::from([("key".into(), json)]);
 
-                let literal_item = LiteralItem::new(api.to_string(), Some(metadata));
+                    LiteralItem::new(api.to_string(), Some(metadata))
+                })
+                .collect();
 
-                w.select_item(&literal_item);
-            }
+            // ダイアログの一覧はコンテキスト切り替え前のものが残っていることがあるため、
+            // 一覧の内容に依存せず選択状態を丸ごと復元する。
+            // ダイアログを開いたときに最新の一覧へ置き換わる際、
+            // 一致するアイテムの選択状態は引き継がれる。
+            w.replace_selected_items(items);
         }
 
         Kube::Api(ApiMessage::Response(res)) => {

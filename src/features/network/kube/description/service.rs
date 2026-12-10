@@ -91,18 +91,17 @@ where
             None
         };
 
-        let related_httproutes: Option<List<HTTPRoute>> = if httproute_v1_served(&self.api_resources)
-            .await
-        {
-            omit_on_error(
-                RelatedClient::new(self.client, &self.namespace)
-                    .related_resources::<HTTPRoute, _>(&vec![service.name_any()])
-                    .await,
-                "httproutes",
-            )
-        } else {
-            None
-        };
+        let related_httproutes: Option<List<HTTPRoute>> =
+            if httproute_v1_served(&self.api_resources).await {
+                omit_on_error(
+                    RelatedClient::new(self.client, &self.namespace)
+                        .related_resources::<HTTPRoute, _>(&vec![service.name_any()])
+                        .await,
+                    "httproutes",
+                )
+            } else {
+                None
+            };
 
         let related_gateways: Option<List<Gateway>> = if let Some(routes) = &related_httproutes {
             let names = gateway_names(routes);

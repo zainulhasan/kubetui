@@ -176,12 +176,7 @@ pub async fn discover_services(
                 .clone()
                 .unwrap_or_else(|| route_namespace.to_string());
 
-            seen.insert((
-                namespace,
-                r.name.clone(),
-                r.group.clone(),
-                r.kind.clone(),
-            ))
+            seen.insert((namespace, r.name.clone(), r.group.clone(), r.kind.clone()))
         })
         .map(move |r| (route_namespace.to_string(), r))
         .collect();

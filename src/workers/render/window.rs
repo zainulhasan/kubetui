@@ -182,7 +182,15 @@ impl WindowInit {
         let builder = builder.action('h', open_help).action('?', open_help);
         let builder = builder.action('y', open_yaml);
         let builder = builder.action('e', move |w: &mut Window| {
-            w.open_notification_dialog(NOTIFICATION_DIALOG_ID);
+            match w.opening_dialog_id() {
+                // Toggle off when already open, preserving scroll/search
+                // state instead of resetting it by reopening.
+                Some(NOTIFICATION_DIALOG_ID) => w.close_dialog(),
+                // Another dialog (e.g. the modal error dialog) is open;
+                // opening the notifications would silently replace it.
+                Some(_) => {}
+                None => w.open_notification_dialog(NOTIFICATION_DIALOG_ID),
+            }
             EventResult::Nop
         });
 

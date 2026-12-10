@@ -5,7 +5,6 @@ use k8s_openapi::{
         networking::v1::Ingress,
     },
     List,
-    Resource as _,
 };
 use kube::{Resource, ResourceExt};
 use serde_yaml::Mapping;
@@ -21,12 +20,12 @@ use crate::{
     },
 };
 
-use super::related_resources::httproute::gateway_names;
+use super::related_resources::httproute::{gateway_names, httproute_v1_served};
 
 use self::to_value::ToValue;
 
 use super::{
-    related_resources::{to_list_value::ToListValue, RelatedClient},
+    related_resources::{omit_on_error, to_list_value::ToListValue, RelatedClient},
     Fetch,
     FetchedData,
 };
@@ -92,10 +91,15 @@ where
             None
         };
 
-        let related_httproutes: Option<List<HTTPRoute>> = if self.httproute_v1_served().await {
-            RelatedClient::new(self.client, &self.namespace)
-                .related_resources::<HTTPRoute, _>(&vec![service.name_any()])
-                .await?
+        let related_httproutes: Option<List<HTTPRoute>> = if httproute_v1_served(&self.api_resources)
+            .await
+        {
+            omit_on_error(
+                RelatedClient::new(self.client, &self.namespace)
+                    .related_resources::<HTTPRoute, _>(&vec![service.name_any()])
+                    .await,
+                "httproutes",
+            )
         } else {
             None
         };
@@ -106,9 +110,12 @@ where
             if names.is_empty() {
                 None
             } else {
-                RelatedClient::new(self.client, &self.namespace)
-                    .related_resources::<Gateway, _>(&names)
-                    .await?
+                omit_on_error(
+                    RelatedClient::new(self.client, &self.namespace)
+                        .related_resources::<Gateway, _>(&names)
+                        .await,
+                    "gateways",
+                )
             }
         } else {
             None
@@ -163,19 +170,6 @@ where
         }
 
         Ok(value)
-    }
-}
-
-impl<C: KubeClientRequest> ServiceDescriptionWorker<'_, C> {
-    /// Whether the cluster serves `httproutes` at v1. The reverse chain is
-    /// only fetched when served so that clusters without the Gateway API
-    /// CRDs are unaffected.
-    async fn httproute_v1_served(&self) -> bool {
-        self.api_resources.read().await.iter().any(|api| {
-            api.group() == HTTPRoute::GROUP
-                && api.name() == HTTPRoute::URL_PATH_SEGMENT
-                && api.version() == "v1"
-        })
     }
 }
 

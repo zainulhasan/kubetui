@@ -1,9 +1,23 @@
 use k8s_openapi::{List, Resource as _};
 use kube::Resource as _;
 
-use crate::kube::apis::networking::gateway::v1::{Gateway, HTTPRoute};
+use crate::{
+    features::api_resources::kube::SharedApiResources,
+    kube::apis::networking::gateway::v1::{Gateway, HTTPRoute},
+};
 
 use super::Filter;
+
+/// Whether the cluster serves `httproutes` at v1. The reverse chain is
+/// only fetched when served so that clusters without the Gateway API
+/// CRDs are unaffected.
+pub async fn httproute_v1_served(api_resources: &SharedApiResources) -> bool {
+    api_resources.read().await.iter().any(|api| {
+        api.group() == HTTPRoute::GROUP
+            && api.name() == HTTPRoute::URL_PATH_SEGMENT
+            && api.version() == "v1"
+    })
+}
 
 /// True when a backend ref points at a core Service in the route's own
 /// namespace (explicitly or by defaulting).

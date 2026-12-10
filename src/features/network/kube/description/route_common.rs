@@ -149,6 +149,7 @@ pub fn discover_gateways(
         .collect();
 
     result.sort();
+    result.dedup();
 
     if result.is_empty() {
         None
@@ -164,8 +165,24 @@ pub async fn discover_services(
     route_namespace: &str,
     backend_refs: Vec<RefInfo>,
 ) -> Result<Option<RelatedServices>> {
+    // Identical backend refs are common (e.g. several GRPCRoute rules pointing
+    // at the same service); fetch each distinct reference only once.
+    let mut seen = std::collections::BTreeSet::new();
     let fetch_service_args: Vec<_> = backend_refs
         .into_iter()
+        .filter(|r| {
+            let namespace = r
+                .namespace
+                .clone()
+                .unwrap_or_else(|| route_namespace.to_string());
+
+            seen.insert((
+                namespace,
+                r.name.clone(),
+                r.group.clone(),
+                r.kind.clone(),
+            ))
+        })
         .map(move |r| (route_namespace.to_string(), r))
         .collect();
 
@@ -185,6 +202,7 @@ pub async fn discover_services(
     let mut result = task.await?;
 
     result.sort();
+    result.dedup();
 
     if result.is_empty() {
         Ok(None)
@@ -255,6 +273,7 @@ pub async fn discover_pods(
     let mut result = task.await?;
 
     result.sort();
+    result.dedup();
 
     if result.is_empty() {
         Ok(None)
@@ -272,6 +291,12 @@ async fn fetch_pods(
     let spec = svc.spec.as_ref()?;
 
     let selector = spec.selector.as_ref()?;
+
+    // An empty selector map serializes to an empty labelSelector, which the
+    // API server matches against every pod in the namespace.
+    if selector.is_empty() {
+        return None;
+    }
 
     let label_selector = selector_to_query(selector);
 
@@ -329,4 +354,103 @@ pub async fn discover_related_resources(
             pods,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parent_ref(name: &str) -> RefInfo {
+        RefInfo {
+            group: None,
+            kind: None,
+            name: name.into(),
+            namespace: None,
+        }
+    }
+
+    mod discover_gateways {
+        use super::*;
+        use pretty_assertions::assert_eq;
+
+        #[test]
+        fn デフォルトのnamespaceはルートのnamespaceになる() {
+            let refs = vec![parent_ref("gw-1")];
+
+            let actual = discover_gateways("default", &refs).unwrap();
+
+            assert_eq!(
+                actual,
+                vec![RelatedGateway {
+                    name: "gw-1".into(),
+                    namespace: "default".into(),
+                }]
+            );
+        }
+
+        #[test]
+        fn 重複する参照はひとつにまとめる() {
+            // sectionName 違いで同じ Gateway を指す複数の parentRefs
+            let refs = vec![parent_ref("gw-1"), parent_ref("gw-1"), parent_ref("gw-2")];
+
+            let actual = discover_gateways("default", &refs).unwrap();
+
+            assert_eq!(
+                actual,
+                vec![
+                    RelatedGateway {
+                        name: "gw-1".into(),
+                        namespace: "default".into(),
+                    },
+                    RelatedGateway {
+                        name: "gw-2".into(),
+                        namespace: "default".into(),
+                    },
+                ]
+            );
+        }
+
+        #[test]
+        fn gateway以外の参照はスキップする() {
+            let refs = vec![
+                RefInfo {
+                    group: Some("servicemesh.example.com".into()),
+                    kind: Some("Mesh".into()),
+                    name: "mesh".into(),
+                    namespace: None,
+                },
+                parent_ref("gw-1"),
+            ];
+
+            let actual = discover_gateways("default", &refs).unwrap();
+
+            assert_eq!(
+                actual,
+                vec![RelatedGateway {
+                    name: "gw-1".into(),
+                    namespace: "default".into(),
+                }]
+            );
+        }
+
+        #[test]
+        fn 空の参照ではnoneを返す() {
+            assert!(discover_gateways("default", &[]).is_none());
+        }
+    }
+
+    mod selector_to_query {
+        use super::*;
+        use pretty_assertions::assert_eq;
+
+        #[test]
+        fn ラベルをカンマ区切りのクエリに変換する() {
+            let selector = std::collections::BTreeMap::from([
+                ("app".to_string(), "web".to_string()),
+                ("version".to_string(), "v1".to_string()),
+            ]);
+
+            assert_eq!(selector_to_query(&selector), "app=web,version=v1");
+        }
+    }
 }

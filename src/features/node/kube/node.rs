@@ -100,7 +100,7 @@ async fn get_node_table<C: KubeClientRequest>(
 
     let specs = node_columns.specs();
 
-    let mut builtin_targets: Vec<&str> = specs
+    let builtin_targets: Vec<&str> = specs
         .iter()
         .filter_map(|s| {
             match s {

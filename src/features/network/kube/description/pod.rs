@@ -1,4 +1,3 @@
-use k8s_openapi::Resource as _;
 use k8s_openapi::{
     api::{
         core::v1::{Pod, Service},
@@ -12,7 +11,7 @@ use serde_yaml::Mapping;
 use self::{extract::Extract, to_value::ToValue};
 
 use super::{
-    related_resources::{to_list_value::ToListValue, RelatedClient},
+    related_resources::{omit_on_error, to_list_value::ToListValue, RelatedClient},
     Fetch,
     FetchedData,
     Result,
@@ -29,7 +28,7 @@ use crate::{
     },
 };
 
-use super::related_resources::httproute::gateway_names;
+use super::related_resources::httproute::{gateway_names, httproute_v1_served};
 
 pub(super) struct PodDescriptionWorker<'a, C>
 where
@@ -95,12 +94,15 @@ impl<'a, C: KubeClientRequest> Fetch<'a, C> for PodDescriptionWorker<'a, C> {
 
         let related_httproutes: Option<List<HTTPRoute>> = if let Some(services) = &related_services
         {
-            if self.httproute_v1_served().await {
+            if httproute_v1_served(&self.api_resources).await {
                 let services = services.items.iter().map(|svc| svc.name_any()).collect();
 
-                RelatedClient::new(self.client, &self.namespace)
-                    .related_resources::<HTTPRoute, _>(&services)
-                    .await?
+                omit_on_error(
+                    RelatedClient::new(self.client, &self.namespace)
+                        .related_resources::<HTTPRoute, _>(&services)
+                        .await,
+                    "httproutes",
+                )
             } else {
                 None
             }
@@ -114,9 +116,12 @@ impl<'a, C: KubeClientRequest> Fetch<'a, C> for PodDescriptionWorker<'a, C> {
             if names.is_empty() {
                 None
             } else {
-                RelatedClient::new(self.client, &self.namespace)
-                    .related_resources::<Gateway, _>(&names)
-                    .await?
+                omit_on_error(
+                    RelatedClient::new(self.client, &self.namespace)
+                        .related_resources::<Gateway, _>(&names)
+                        .await,
+                    "gateways",
+                )
             }
         } else {
             None
@@ -174,19 +179,6 @@ impl<'a, C: KubeClientRequest> Fetch<'a, C> for PodDescriptionWorker<'a, C> {
         }
 
         Ok(value)
-    }
-}
-
-impl<C: KubeClientRequest> PodDescriptionWorker<'_, C> {
-    /// Whether the cluster serves `httproutes` at v1. The reverse chain is
-    /// only fetched when served so that clusters without the Gateway API
-    /// CRDs are unaffected.
-    async fn httproute_v1_served(&self) -> bool {
-        self.api_resources.read().await.iter().any(|api| {
-            api.group() == HTTPRoute::GROUP
-                && api.name() == HTTPRoute::URL_PATH_SEGMENT
-                && api.version() == "v1"
-        })
     }
 }
 
@@ -829,6 +821,85 @@ mod tests {
         let result = worker.fetch().await.unwrap();
         let result = result.join("\n");
 
+        assert!(
+            !result.contains("httproutes:"),
+            "unexpected httproutes:\n{}",
+            result
+        );
+        assert!(
+            !result.contains("gateways:"),
+            "unexpected gateways:\n{}",
+            result
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn httproutesの取得に失敗してもdescription全体は失敗しない() {
+        use crate::features::api_resources::kube::ApiResource;
+        use crate::kube::apis::networking::gateway::v1::HTTPRoute;
+        use kube::discovery::Scope;
+
+        let mut client = MockTestKubeClient::new();
+        mock_expect!(
+        client,
+            request,
+            [
+                (
+                    Pod,
+                    eq("/api/v1/namespaces/default/pods/test"),
+                    Ok(pod())
+                ),
+                (
+                    List<Service>,
+                    eq("/api/v1/namespaces/default/services"),
+                    Ok(services())
+                ),
+                (
+                    List<Ingress>,
+                    eq("/apis/networking.k8s.io/v1/namespaces/default/ingresses"),
+                    Ok(ingresses())
+                ),
+                (
+                    List<NetworkPolicy>,
+                    eq("/apis/networking.k8s.io/v1/namespaces/default/networkpolicies"),
+                    Ok(networkpolicies())
+                ),
+                (
+                    List<HTTPRoute>,
+                    eq("/apis/gateway.networking.k8s.io/v1/namespaces/default/httproutes"),
+                    Err(anyhow::anyhow!("the server is unable to list httproutes: forbidden"))
+                )
+            ]
+        );
+
+        let target_params = NetworkRequestTargetParams {
+            namespace: "default".to_string(),
+            name: "test".to_string(),
+            version: "v1".to_string(),
+        };
+
+        let api_resources = std::sync::Arc::new(tokio::sync::RwLock::new(ApiResources::from([
+            ApiResource::Apis {
+                group: "gateway.networking.k8s.io".to_string(),
+                name: "httproutes".to_string(),
+                version: "v1".to_string(),
+                preferred_version: true,
+                scope: Scope::Namespaced,
+            },
+        ])));
+
+        let worker = PodDescriptionWorker::new(&client, target_params, api_resources);
+
+        // RBAC などで httproutes を list できなくても、services など他の
+        // 関連リソースは描画され、httproutes/gateways セクションだけが省略される
+        let result = worker.fetch().await.unwrap();
+        let result = result.join("\n");
+
+        assert!(
+            result.contains("services:"),
+            "missing services:\n{}",
+            result
+        );
         assert!(
             !result.contains("httproutes:"),
             "unexpected httproutes:\n{}",

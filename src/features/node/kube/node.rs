@@ -13,8 +13,8 @@ use crate::{
     kube::{
         apis::v1_table::Table,
         table::{
-            extend_columns_with_highlight_targets,
             matched_highlight_style,
+            resolve_highlight_column_indexes,
             row_label_value,
             HighlightRule,
             KubeTable,
@@ -100,7 +100,7 @@ async fn get_node_table<C: KubeClientRequest>(
 
     let specs = node_columns.specs();
 
-    let mut builtin_targets: Vec<&str> = specs
+    let builtin_targets: Vec<&str> = specs
         .iter()
         .filter_map(|s| {
             match s {
@@ -109,13 +109,6 @@ async fn get_node_table<C: KubeClientRequest>(
             }
         })
         .collect();
-
-    // Resolve highlight targets against the raw table response so that
-    // rules match even when the targeted column is not displayed. Extended
-    // columns are appended after the display columns, so the leading indexes
-    // still align with the display spec list.
-    let highlight_positions =
-        extend_columns_with_highlight_targets(&mut builtin_targets, highlight_rules);
 
     let base_path = Node::url_path(&(), None);
     let path = {
@@ -134,6 +127,11 @@ async fn get_node_table<C: KubeClientRequest>(
     let table: Table = client.request_table(&path).await?;
 
     let builtin_indexes = table.find_indexes(&builtin_targets)?;
+
+    // Resolve highlight targets against the raw table response so that
+    // rules match even when the targeted column is not displayed. A target
+    // absent from the response simply never matches.
+    let highlight_indexes = resolve_highlight_column_indexes(&table, highlight_rules);
 
     let name_pos = specs
         .iter()
@@ -161,13 +159,8 @@ async fn get_node_table<C: KubeClientRequest>(
                 .collect();
             let name = cells[name_pos].clone();
 
-            let color = matched_highlight_style(
-                highlight_rules,
-                &highlight_positions,
-                &builtin_indexes,
-                row,
-            )
-            .map(style_to_ansi);
+            let color = matched_highlight_style(highlight_rules, &highlight_indexes, row)
+                .map(style_to_ansi);
 
             let mut cells = cells;
             if let Some(color) = color {

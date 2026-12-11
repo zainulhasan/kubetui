@@ -111,36 +111,24 @@ pub fn row_label_value<'a>(row: &'a TableRow, key: &str) -> Option<&'a str> {
         .as_str()
 }
 
-/// Extend a fetch column list with the builtin columns referenced by
-/// highlight rules, returning per-rule positions in the extended list.
+/// Resolve the cell index of each rule's column target in the table
+/// response, independently of the displayed columns.
 ///
 /// Highlight targets are matched against the raw table response, so columns
 /// that rules reference must be resolved even when they are not displayed.
-/// `Column` targets already present in the list reuse their position;
-/// missing ones are appended. `Label` targets do not need a column (their
-/// value comes from object metadata) and yield `None`.
-///
-/// Rule targets are validated against the builtin column enums at config
-/// load time, so every `Column` target names a column the server is expected
-/// to return.
-pub fn extend_columns_with_highlight_targets<'a>(
-    columns: &mut Vec<&'a str>,
-    rules: &'a [HighlightRule],
+/// A target absent from the response resolves to `None` and the rule simply
+/// never matches — a cluster omitting a non-displayed wide column must not
+/// fail the whole table. `Label` targets do not need a column (their value
+/// comes from object metadata) and always yield `None` here.
+pub fn resolve_highlight_column_indexes(
+    table: &Table,
+    rules: &[HighlightRule],
 ) -> Vec<Option<usize>> {
     rules
         .iter()
         .map(|rule| {
             match &rule.target {
-                HighlightTarget::Column(name) => {
-                    let pos = match columns.iter().position(|c| *c == name) {
-                        Some(pos) => pos,
-                        None => {
-                            columns.push(name);
-                            columns.len() - 1
-                        }
-                    };
-                    Some(pos)
-                }
+                HighlightTarget::Column(name) => table.find_index(name),
                 HighlightTarget::Label(_) => None,
             }
         })
@@ -149,18 +137,18 @@ pub fn extend_columns_with_highlight_targets<'a>(
 
 /// Style of the first highlight rule matching the row, if any.
 ///
-/// `column_positions` are the per-rule positions in the fetch column list as
-/// returned by [`extend_columns_with_highlight_targets`], and `indexes` maps
-/// those positions into `row.cells` (see [`Table::find_indexes`]).
+/// `column_indexes` are the per-rule cell indexes in the table response as
+/// returned by [`resolve_highlight_column_indexes`].
 pub fn matched_highlight_style(
     rules: &[HighlightRule],
-    column_positions: &[Option<usize>],
-    indexes: &[usize],
+    column_indexes: &[Option<usize>],
     row: &TableRow,
 ) -> Option<Style> {
-    rules.iter().zip(column_positions).find_map(|(rule, pos)| {
+    rules.iter().zip(column_indexes).find_map(|(rule, index)| {
         let value = match &rule.target {
-            HighlightTarget::Column(_) => pos.map(|p| row.cells[indexes[p]].to_string()),
+            HighlightTarget::Column(_) => {
+                index.and_then(|i| row.cells.get(i)).map(|v| v.to_string())
+            }
             HighlightTarget::Label(key) => row_label_value(row, key).map(str::to_string),
         };
 
@@ -185,6 +173,32 @@ where
         .rows
         .iter()
         .map(|row| (create_cells)(row, &indexes))
+        .collect())
+}
+
+/// [`get_resource_per_namespace`] variant that additionally resolves
+/// highlight rule targets against the table response, passing the per-rule
+/// cell indexes to the cell builder.
+pub async fn get_resource_per_namespace_with_highlights<F>(
+    client: &KubeClient,
+    path: String,
+    target_values: &[&str],
+    highlight_rules: &[HighlightRule],
+    create_cells: F,
+) -> Result<Vec<KubeTableRow>>
+where
+    F: Fn(&TableRow, &[usize], &[Option<usize>]) -> KubeTableRow,
+{
+    let table: Table = client.request_table(&path).await?;
+
+    let indexes = table.find_indexes(target_values)?;
+
+    let highlight_indexes = resolve_highlight_column_indexes(&table, highlight_rules);
+
+    Ok(table
+        .rows
+        .iter()
+        .map(|row| (create_cells)(row, &indexes, &highlight_indexes))
         .collect())
 }
 
@@ -218,6 +232,24 @@ mod highlight_tests {
         }
     }
 
+    fn make_table(column_names: &[&str]) -> Table {
+        Table {
+            column_definitions: column_names
+                .iter()
+                .map(|name| {
+                    crate::kube::apis::v1_table::TableColumnDefinition {
+                        name: name.to_string(),
+                        r#type: String::new(),
+                        format: String::new(),
+                        description: String::new(),
+                        priority: 0,
+                    }
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
     fn column_rule(column: &str, pattern: &str, color: Color) -> HighlightRule {
         HighlightRule {
             target: HighlightTarget::Column(column.to_string()),
@@ -234,54 +266,52 @@ mod highlight_tests {
         }
     }
 
-    mod extend_columns_with_highlight_targets {
+    mod resolve_highlight_column_indexes {
         use super::*;
 
         #[test]
-        fn 表示列にない列が末尾に追加される() {
+        fn 応答に存在する列はセル位置に解決される() {
+            let table = make_table(&["Name", "Status", "Age"]);
             let rules = vec![column_rule("Status", "x", Color::Red)];
-            let mut columns = vec!["Name"];
 
-            let positions = extend_columns_with_highlight_targets(&mut columns, &rules);
+            let indexes = resolve_highlight_column_indexes(&table, &rules);
 
-            assert_eq!(columns, vec!["Name", "Status"]);
-            assert_eq!(positions, vec![Some(1)]);
+            assert_eq!(indexes, vec![Some(1)]);
         }
 
         #[test]
-        fn 表示列に既にある列はその位置を再利用する() {
-            let rules = vec![column_rule("Status", "x", Color::Red)];
-            let mut columns = vec!["Name", "Status"];
+        fn 応答にない列はnoneになりエラーにならない() {
+            // A cluster omitting a non-displayed wide column (e.g. a custom
+            // apiserver without "Nominated Node") must not fail the table.
+            let table = make_table(&["Name", "Age"]);
+            let rules = vec![column_rule("Nominated Node", "x", Color::Red)];
 
-            let positions = extend_columns_with_highlight_targets(&mut columns, &rules);
+            let indexes = resolve_highlight_column_indexes(&table, &rules);
 
-            assert_eq!(columns, vec!["Name", "Status"]);
-            assert_eq!(positions, vec![Some(1)]);
+            assert_eq!(indexes, vec![None]);
         }
 
         #[test]
-        fn 複数ルールで同じ列を重複追加しない() {
+        fn 複数ルールで同じ列は同じ位置に解決される() {
+            let table = make_table(&["Name", "Status"]);
             let rules = vec![
                 column_rule("Status", "x", Color::Red),
                 column_rule("Status", "y", Color::Blue),
             ];
-            let mut columns = vec!["Name"];
 
-            let positions = extend_columns_with_highlight_targets(&mut columns, &rules);
+            let indexes = resolve_highlight_column_indexes(&table, &rules);
 
-            assert_eq!(columns, vec!["Name", "Status"]);
-            assert_eq!(positions, vec![Some(1), Some(1)]);
+            assert_eq!(indexes, vec![Some(1), Some(1)]);
         }
 
         #[test]
-        fn ラベルターゲットは列を追加しない() {
+        fn ラベルターゲットは列を解決しない() {
+            let table = make_table(&["Name"]);
             let rules = vec![label_rule("app", "x", Color::Red)];
-            let mut columns = vec!["Name"];
 
-            let positions = extend_columns_with_highlight_targets(&mut columns, &rules);
+            let indexes = resolve_highlight_column_indexes(&table, &rules);
 
-            assert_eq!(columns, vec!["Name"]);
-            assert_eq!(positions, vec![None]);
+            assert_eq!(indexes, vec![None]);
         }
     }
 
@@ -292,30 +322,33 @@ mod highlight_tests {
         fn 表示列に含まれなくてもサーバ応答の列値でマッチする() {
             // Regression test for the display-dependence bug: the rule must
             // match on raw response data even when Status is not displayed.
+            let table = make_table(&["Name", "Status"]);
             let rules = vec![column_rule("Status", "Err", Color::Red)];
-            let mut columns = vec!["Name"];
-            let positions = extend_columns_with_highlight_targets(&mut columns, &rules);
+            let indexes = resolve_highlight_column_indexes(&table, &rules);
 
-            // Server response: Name=cell[0], Status=cell[1]
             let row = make_row(&["web", "ErrImagePull"]);
-            let indexes = [0, 1];
 
-            let style = matched_highlight_style(&rules, &positions, &indexes, &row);
+            let style = matched_highlight_style(&rules, &indexes, &row);
 
             assert_eq!(style, Some(Style::default().fg(Color::Red)));
         }
 
         #[test]
+        fn 列が応答になければマッチしない() {
+            let rules = vec![column_rule("Status", "Err", Color::Red)];
+            let indexes = vec![None];
+            let row = make_row(&["ErrImagePull"]);
+
+            assert_eq!(matched_highlight_style(&rules, &indexes, &row), None);
+        }
+
+        #[test]
         fn マッチしなければnone() {
             let rules = vec![column_rule("Status", "Err", Color::Red)];
-            let positions = vec![Some(0)];
+            let indexes = vec![Some(0)];
             let row = make_row(&["Running"]);
-            let indexes = [0];
 
-            assert_eq!(
-                matched_highlight_style(&rules, &positions, &indexes, &row),
-                None
-            );
+            assert_eq!(matched_highlight_style(&rules, &indexes, &row), None);
         }
 
         #[test]
@@ -325,11 +358,10 @@ mod highlight_tests {
                 "^v0\\.",
                 Color::Yellow,
             )];
-            let positions = vec![None];
+            let indexes = vec![None];
             let row = make_row_with_labels(&["web"], &[("app.kubernetes.io/version", "v0.9.1")]);
-            let indexes: [usize; 1] = [0];
 
-            let style = matched_highlight_style(&rules, &positions, &indexes, &row);
+            let style = matched_highlight_style(&rules, &indexes, &row);
 
             assert_eq!(style, Some(Style::default().fg(Color::Yellow)));
         }
@@ -337,14 +369,10 @@ mod highlight_tests {
         #[test]
         fn ラベルが存在しなければマッチしない() {
             let rules = vec![label_rule("missing", "x", Color::Yellow)];
-            let positions = vec![None];
+            let indexes = vec![None];
             let row = make_row_with_labels(&["web"], &[("app", "x")]);
-            let indexes: [usize; 1] = [0];
 
-            assert_eq!(
-                matched_highlight_style(&rules, &positions, &indexes, &row),
-                None
-            );
+            assert_eq!(matched_highlight_style(&rules, &indexes, &row), None);
         }
 
         #[test]
@@ -353,11 +381,10 @@ mod highlight_tests {
                 column_rule("Status", "Err", Color::Red),
                 column_rule("Status", "o", Color::Blue),
             ];
-            let positions = vec![Some(0), Some(0)];
+            let indexes = vec![Some(0), Some(0)];
             let row = make_row(&["Error"]);
-            let indexes = [0];
 
-            let style = matched_highlight_style(&rules, &positions, &indexes, &row);
+            let style = matched_highlight_style(&rules, &indexes, &row);
 
             assert_eq!(style, Some(Style::default().fg(Color::Red)));
         }

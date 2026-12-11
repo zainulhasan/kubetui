@@ -1,9 +1,23 @@
-use k8s_openapi::List;
+use k8s_openapi::{List, Resource as _};
 use kube::Resource as _;
 
-use crate::kube::apis::networking::gateway::v1::{Gateway, HTTPRoute};
+use crate::{
+    features::api_resources::kube::SharedApiResources,
+    kube::apis::networking::gateway::v1::{Gateway, HTTPRoute},
+};
 
 use super::Filter;
+
+/// Whether the cluster serves `httproutes` at v1. The reverse chain is
+/// only fetched when served so that clusters without the Gateway API
+/// CRDs are unaffected.
+pub async fn httproute_v1_served(api_resources: &SharedApiResources) -> bool {
+    api_resources.read().await.iter().any(|api| {
+        api.group() == HTTPRoute::GROUP
+            && api.name() == HTTPRoute::URL_PATH_SEGMENT
+            && api.version() == "v1"
+    })
+}
 
 /// True when a backend ref points at a core Service in the route's own
 /// namespace (explicitly or by defaulting).
@@ -72,20 +86,20 @@ impl Filter<Vec<String>> for List<HTTPRoute> {
 
 /// True when a parent ref points at a Gateway in the route's own namespace
 /// (explicitly or by defaulting).
+///
+/// Only an absent group defaults to `gateway.networking.k8s.io`; an explicit
+/// empty group is the Kubernetes core group and never refers to a Gateway.
 fn references_gateway(
     route_namespace: Option<&str>,
     group: Option<&String>,
     kind: Option<&String>,
     namespace: Option<&String>,
 ) -> bool {
-    if group
-        .as_ref()
-        .is_some_and(|g| !g.is_empty() && *g != "gateway.networking.k8s.io")
-    {
+    if group.is_some_and(|g| g != Gateway::GROUP) {
         return false;
     }
 
-    if kind.as_ref().is_some_and(|k| *k != "Gateway") {
+    if kind.is_some_and(|k| k != Gateway::KIND) {
         return false;
     }
 
@@ -377,6 +391,31 @@ mod tests {
                         - name: mesh
                           kind: Mesh
                           group: servicemesh.example.com
+                "
+            };
+            let routes: List<HTTPRoute> = serde_yaml::from_str(yaml).unwrap();
+
+            let actual = gateway_names(&routes);
+
+            assert_eq!(actual, vec!["gw-1"]);
+        }
+
+        #[test]
+        fn 空のgroupを明示するparent_refは除外する() {
+            // GAMMA mesh など core group ("") を明示する参照は
+            // Gateway ではないので対象にしない
+            let yaml = indoc! {
+                "
+                items:
+                  - metadata:
+                      name: route-1
+                      namespace: default
+                    spec:
+                      parentRefs:
+                        - name: mesh-service
+                          group: ''
+                          kind: Service
+                        - name: gw-1
                 "
             };
             let routes: List<HTTPRoute> = serde_yaml::from_str(yaml).unwrap();

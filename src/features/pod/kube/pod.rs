@@ -15,8 +15,7 @@ use crate::{
     kube::{
         apis::v1_table::TableRow,
         table::{
-            extend_columns_with_highlight_targets,
-            get_resource_per_namespace,
+            get_resource_per_namespace_with_highlights,
             insert_ns,
             matched_highlight_style,
             row_label_value,
@@ -181,7 +180,7 @@ impl PodPoller {
             .position(|s| matches!(s, PodColumnSpec::Builtin(PodColumn::Name)))
             .expect("Name column must be present in pod columns");
 
-        let mut columns: Vec<&str> = pod_columns
+        let columns: Vec<&str> = pod_columns
             .specs()
             .iter()
             .filter_map(|s| {
@@ -192,18 +191,12 @@ impl PodPoller {
             })
             .collect();
 
-        // Resolve highlight targets against the raw table response so that
-        // rules match even when the targeted column is not displayed.
-        let highlight_positions =
-            extend_columns_with_highlight_targets(&mut columns, &self.config.highlight_rules);
-
         let pod_columns_specs: Vec<PodColumnSpec> = pod_columns.specs().to_vec();
 
         let label_selector = label_selector.map(|s| s.to_string());
 
         try_join_all(namespaces.iter().map(|ns| {
             let pod_columns_specs = pod_columns_specs.clone();
-            let highlight_positions = highlight_positions.clone();
             let base_path = Pod::url_path(&Default::default(), Some(ns));
             let path = match label_selector.as_deref().filter(|s| !s.is_empty()) {
                 Some(sel) => {
@@ -215,28 +208,20 @@ impl PodPoller {
                 }
                 None => base_path,
             };
-            let display_builtin_count = pod_columns_specs
-                .iter()
-                .filter(|s| matches!(s, PodColumnSpec::Builtin(_)))
-                .count();
 
-            get_resource_per_namespace(
+            get_resource_per_namespace_with_highlights(
                 &self.kube_client,
                 path,
                 &columns,
-                move |row: &TableRow, indexes: &[usize]| {
-                    // The extended highlight columns are appended after the
-                    // display columns, so the leading indexes still align
-                    // with the display spec list.
-                    let mut row_cells =
-                        build_row_cells(&pod_columns_specs, row, &indexes[..display_builtin_count]);
+                &self.config.highlight_rules,
+                move |row: &TableRow, indexes: &[usize], highlight_indexes: &[Option<usize>]| {
+                    let mut row_cells = build_row_cells(&pod_columns_specs, row, indexes);
 
                     let name = row_cells[name_index].clone();
 
                     let color = matched_highlight_style(
                         &self.config.highlight_rules,
-                        &highlight_positions,
-                        indexes,
+                        highlight_indexes,
                         row,
                     )
                     .map(style_to_ansi);

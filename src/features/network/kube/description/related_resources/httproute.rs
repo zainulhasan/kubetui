@@ -403,7 +403,10 @@ mod tests {
         #[test]
         fn 空のgroupを明示するparent_refは除外する() {
             // GAMMA mesh など core group ("") を明示する参照は
-            // Gateway ではないので対象にしない
+            // Gateway ではないので対象にしない。
+            // mesh-service は kind を省略しているため kind の既定値
+            // (Gateway) に倒れてしまう参照であり、group のチェックだけで
+            // 除外できることを確認する。
             let yaml = indoc! {
                 "
                 items:
@@ -413,6 +416,8 @@ mod tests {
                     spec:
                       parentRefs:
                         - name: mesh-service
+                          group: ''
+                        - name: gamma-mesh
                           group: ''
                           kind: Service
                         - name: gw-1
